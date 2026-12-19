@@ -42,14 +42,7 @@ jobs:
       - run: npm test
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e
-      - name: Audit frontend dependencies
-        id: audit
-        run: npm audit --audit-level=high
-      - name: Show compatible lockfile fixes for review
-        if: failure() && steps.audit.outcome == 'failure'
-        run: |
-          npm audit fix --package-lock-only --ignore-scripts --audit-level=high
-          git diff -- package-lock.json
+      - run: npm audit --audit-level=high
 
   containers:
     runs-on: ubuntu-latest
