@@ -1,18 +1,63 @@
 # Multi-Agent AI Document Pipeline
 
-DocPipeline classifies a business document, extracts fields for its type, and flags results that need review. The React workspace displays the source input alongside the result. You can inspect the structured fields and download the complete JSON response.
+A document-processing workspace that classifies business documents, extracts structured fields and validates results through three specialized processing stages. Built with Python, FastAPI and React, with an optional event-driven AWS deployment path.
 
-The default FastAPI pipeline runs locally with deterministic rules. It works without cloud credentials or a model server. Optional model providers use the same three stages. The default build makes no AWS requests. An opt-in queued client and a separate SAM stack are included for deployment testing.
+## Project highlights
+
+- **Mixed-format batch processing:** upload up to 25 documents with three concurrent client workers and independent failure handling.
+- **Business document support:** PDF, Word, Excel, TXT, Markdown, JSON and CSV, subject to the format restrictions below.
+- **Three-stage pipeline:** classification, schema-specific extraction and business-rule validation with human-review flags.
+- **Interactive workspace:** inspect source documents, track individual processing results, retry failures and export structured JSON.
+- **Cloud-ready workflow:** optional Amazon Bedrock model integration, Lambda workers, SQS queues and dead-letter queues, DynamoDB conditional writes, S3 uploads and API Gateway, provisioned through AWS SAM/CloudFormation.
+- **Offline-first development:** no AWS account, API key or paid model is required for the default Docker application.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    UI[React batch workspace] --> API[FastAPI local API]
+    API --> C[Classifier]
+    C --> E[Extractor]
+    E --> V[Validator]
+    V --> R[Structured result and review decision]
+    R --> UI
+```
+
+The optional cloud workflow uses a different transport and persistence layer:
+
+```mermaid
+flowchart TD
+    UI[Authenticated workspace] --> GW[API Gateway jobs API]
+    GW --> S3[Signed S3 upload]
+    S3 --> Q1[Classification queue]
+    Q1 --> L1[Classifier Lambda]
+    L1 --> Q2[Extraction queue]
+    Q2 --> L2[Extractor Lambda]
+    L2 --> Q3[Validation queue]
+    Q3 --> L3[Validator Lambda]
+    L1 & L2 & L3 --> DB[DynamoDB job state]
+    L1 & L2 & L3 --> M[Bedrock model]
+    Q1 --> D1[Classification DLQ]
+    Q2 --> D2[Extraction DLQ]
+    Q3 --> D3[Validation DLQ]
+    GW --> DB
+```
+
+**Deployment status:** The local application and offline cloud workflow tests are implemented. Live AWS deployment, identity-provider integration and cloud acceptance testing remain outstanding. Local parallel processing does not use SQS, and deterministic mode does not call an LLM.
 
 ## Run locally
 
-With Docker Compose, run the following from the repository root.
+Install and start Docker Desktop (or Docker Engine with Compose). Clone the repository and run from its root.
 
 ```bash
+git clone https://github.com/Gouthamraju11/MultiAgent-AI-DocPipeline.git
+cd MultiAgent-AI-DocPipeline
 docker compose up --build
 ```
 
 Open [the workspace](http://127.0.0.1:8080). Choose **Load sample → Mixed batch (7 files)** and then **Process 7 documents**. Select any row to inspect its fields. **Export batch** preserves input order and includes file names, statuses and errors. For one file, choose **Load sample → Invoice** and **Process document**. Look for invoice number `NS-2048`, a total of `$945.00` and **Validation passed**. Delete the vendor value and run again. The result should require review. **Export JSON** includes the review decision.
+
+To stop the application, press Ctrl+C and run `docker compose down`. If the workspace does not open, check `docker compose ps` and `docker compose logs --tail=100`.
 
 ### Batch behavior
 
