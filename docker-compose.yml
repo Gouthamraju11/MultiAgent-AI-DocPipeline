@@ -13,7 +13,11 @@ services:
       retries: 5
 
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        VITE_JOBS_ENDPOINT: ${VITE_JOBS_ENDPOINT:-}
+        VITE_UPLOAD_ORIGIN: ${VITE_UPLOAD_ORIGIN:-}
     ports:
       - 127.0.0.1:8080:80
     depends_on:

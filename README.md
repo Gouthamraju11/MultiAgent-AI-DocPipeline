@@ -2,7 +2,7 @@
 
 DocPipeline classifies a business document, extracts fields for its type, and flags results that need review. The React workspace displays the source input alongside the result. You can inspect the structured fields and download the complete JSON response.
 
-The default FastAPI pipeline runs locally with deterministic rules. It works without cloud credentials or a model server. Optional model providers use the same three stages. The repository also contains an independent, undeployed AWS design. The local app does not submit AWS jobs.
+The default FastAPI pipeline runs locally with deterministic rules. It works without cloud credentials or a model server. Optional model providers use the same three stages. The default build makes no AWS requests. An opt-in queued client and a separate SAM stack are included for deployment testing.
 
 ## Run locally
 
@@ -12,7 +12,14 @@ With Docker Compose, run the following from the repository root.
 docker compose up --build
 ```
 
-Open [the workspace](http://127.0.0.1:8080). Use **Load sample → Invoice**, then **Process document**. Look for invoice number `NS-2048`, a total of `$945.00` and **Validation passed**. Delete the vendor value and run again. The result should require review. **Export JSON** includes the review decision.
+Open [the workspace](http://127.0.0.1:8080). Choose **Load sample → Mixed batch (7 files)** and then **Process 7 documents**. Select any row to inspect its fields. **Export batch** preserves input order and includes file names, statuses and errors. For one file, choose **Load sample → Invoice** and **Process document**. Look for invoice number `NS-2048`, a total of `$945.00` and **Validation passed**. Delete the vendor value and run again. The result should require review. **Export JSON** includes the review decision.
+
+### Batch behavior
+
+- Drag or select up to 25 files. **Add files** appends to the current batch. An oversized selection leaves the queue untouched. Equal names remain separate.
+- Three workers submit one file per request. Each worker picks up the next file when it finishes. The local API runs synchronous stages in its thread pool. Only the separately configured queued path uses SQS.
+- Invalid files stay visible with a reason. Pending files run first. Retry one failed row or use **Retry failed**. Completed rows are preserved. A review decision counts as a processed document.
+- Keep the tab open until processing finishes. Local queue state lives in memory. Resetting the batch or refreshing removes it. Exports can contain private data.
 
 ### Development setup
 
@@ -27,17 +34,19 @@ make run-api
 
 In a second terminal, run `make run-ui`. Open [the development workspace](http://localhost:5173) and [API documentation](http://127.0.0.1:8000/docs). Vite forwards `/api` to the backend. If you use a different server, configure `VITE_PROXY_TARGET` or set `VITE_API_URL` in `frontend/.env.local` and allow the UI origin in `CORS_ORIGINS`.
 
-If the initial health check fails, the UI identifies itself as **Browser only**. Pasted text, UTF-8 TXT, Markdown, JSON and simple unquoted CSV can be previewed on device. Every preview requires human review. Select **Reconnect** to check the API again. A failed submission never automatically switches provider and resubmits the document.
+If the initial health check fails, the UI identifies itself as **Browser only**. The browser reads selectable PDF text, DOCX paragraphs and tables, simple XLSX worksheets, pasted text, UTF-8 TXT, Markdown, JSON and unquoted CSV on device. Preview uses the bundled PDF.js worker. Browser Excel previews show raw cell values, so formatted dates and currencies may differ. Every preview requires human review. Select **Reconnect** to check the API again. A failed submission never automatically switches provider and resubmits the document.
 
 ## Document contract
 
-The API accepts one document per request. Supported types are invoice, receipt, contract, form, report, letter and résumé. Ambiguous inputs can return `unknown`.
+The local API accepts one document per request. The UI discovers the installed formats from the health response. Supported types are invoice, receipt, contract, form, report, letter and résumé. Ambiguous inputs can return `unknown`.
 
 | Input | Rules |
 | --- | --- |
 | Text, TXT, MD | At least 10 characters after trimming and at most 200,000 before trimming. Use UTF-8 for files. |
 | PDF | Up to 250 pages with selectable text. Encrypted and image-only files require preprocessing. |
 | DOCX | Includes paragraphs and table rows. Expanded archive limit of 40 MiB and 2,000 entries. |
+| DOC | Binary Word. Docker includes Antiword. Native macOS can use textutil. On other hosts install Antiword or save as DOCX. Legacy DOC is unavailable in the browser preview and queued deployment. |
+| XLSX, XLS | One populated worksheet. Use a header and one record, a two-column field/value table, or single-column text. For ambiguous two-column input include the field/value header. Split multiple invoices into separate files. XLSX formulas and errors must be replaced with values. XLS uses cached values. Up to 5,000 rows, 128 columns and 50,000 cells in the API. XLS requires the API. |
 | JSON | One object with unique labels. Flat scalar fields such as `vendor`, `invoice_number` and `total_amount` work best. |
 | CSV | Headers and one row, or a two-column `field,value` table. Use the API for quoted cells. |
 
@@ -92,16 +101,23 @@ make audit
 
 ## AWS handoff
 
-The existing [SAM template](template.yaml) describes an asynchronous path. Do not expose the job routes publicly before implementing authentication and owner checks. Search for `AWS handoff` in the source.
+The default configuration stays local. The deployment path has offline tests and requires live acceptance in an isolated AWS account.
 
-| Location | Connection to make later |
-| --- | --- |
-| [Frontend client](frontend/src/client.js) | Add an authenticated job client. Create a job, upload with the returned headers, poll with a deadline, handle FAILED and expiry, then map the job result into the UI contract. |
-| [Intake](serverless/handlers/create_job.py) and [lookup](serverless/handlers/get_job.py) | Authenticate callers, store the owner at intake and verify ownership on every lookup. Enforce upload size and prevent replacement after submission. |
-| [Job state](serverless/shared/aws.py) | Configure the execution roles, S3, DynamoDB, SQS and dead-letter queues. Verify retry limits, expiry, conditional writes and duplicate delivery in an isolated account. |
-| [Providers](backend/app/providers.py) and [queued inference](serverless/shared/ai.py) | Confirm model access, region, data policy, timeouts and cost limits before enabling Bedrock. The synchronous adapter and the queued path are independent. |
-| [Reader](backend/app/extractors.py) | Add optional OCR before classification if scanned documents are required. |
+1. Configure an identity provider. Supply its HTTPS issuer, audience, the exact UI origin and an accessible Bedrock model as SAM parameters. Use an authorized test account to validate the template, build for Python 3.12 arm64 and deploy through CloudFormation. Keep runtime credentials in execution roles.
+2. Point the frontend build at the HTTPS API Gateway jobs route with `VITE_JOBS_ENDPOINT` (including `/jobs`) and the exact regional HTTPS S3 origin with `VITE_UPLOAD_ORIGIN` (no path or trailing slash). The host application must supply `globalThis.docPipelineAccessToken` as an async function returning the current user's short-lived JWT. Do not embed credentials in frontend variables. Rebuild after configuration changes.
+3. The client creates a job with filename, content type and size, uploads directly with the signed headers and polls the owner-scoped job URL. An interrupted poll resumes on retry in the same tab. An explicit retry of a terminal failure creates a new job. The ten-minute polling deadline does not cancel an existing job.
+4. Test anonymous access, cross-owner reads, replacement attempts, signed length, CORS, model permissions, concurrent deliveries, alarms and a failed handoff. Configure alarm recipients, cost limits, operator access, retention and throttles. Confirm logs and traces exclude document text and credentials. The queued extractor is limited to 100,000 characters. Its business rules differ from the local rules. Verify them against your documents before switching traffic.
 
-The queued path has a separate 100,000-character model context guard. Reconcile its rules and schema with the local pipeline before switching traffic. Configure CORS for the intended origins, test access isolation, retries and dead-letter recovery, and verify that logs exclude document content. A live AWS acceptance run is still required. Setting a cloud endpoint alone will not switch the UI to the asynchronous protocol.
+### Failure recovery
+
+Each worker receives one SQS message per invocation. Independent invocations can overlap. The job stores a conditional revision, a 135-second stage lease and completed message IDs. The stage output and pending handoff share one write. If sending fails, delivery resumes at the handoff. A crash between sending and recording acknowledgment may send another message. Downstream claims protect completed work. A crash before saving model output can still incur another model call.
+
+Each source queue has a dedicated DLQ after four receives. The document and job expire after seven days, earlier than the queue retention period. Resolve failures within the document lifetime. To isolate a failed document from an exported SQS receive response, run the offline helper with the stage, message ID and job ID.
+
+```bash
+python serverless/replay.py --stage classify --message-id "$MESSAGE_ID" --job-id "$JOB_ID" < received.json > body.json
+```
+
+Choose `classify`, `extract` or `validate` to match the source queue. The helper only prepares the message body. After correcting the cause, an authorized operator can send it to that stage's source queue and verify completion and the audit trail. Preserve the original DLQ message until every affected document is accounted for. Protect and remove temporary exports when finished.
 
 [MIT license](LICENSE) · [Security policy](SECURITY.md)

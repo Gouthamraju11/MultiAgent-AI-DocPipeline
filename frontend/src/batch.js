@@ -15,13 +15,17 @@ export async function processBatch(items, health, update, process = processDocum
   async function worker() {
     while (cursor < items.length) {
       const { id, file } = items[cursor++]
-      update(id, { status: 'Processing', error: '' })
+      update(id, { status: 'Processing', error: '', stage: '' })
       try {
-        const result = await process(health, file)
+        const result = await process(health, file, undefined, (stage) => update(id, { stage }))
         const review = result.pipeline.agent3_validation.human_review_required
-        update(id, { result, status: review ? 'Review' : 'Passed' })
+        update(id, { result, stage: '', status: review ? 'Review' : 'Passed' })
       } catch (error) {
-        update(id, { status: 'Failed', error: error.message || 'Could not process file.' })
+        update(id, {
+          stage: '',
+          status: 'Failed',
+          error: error.message || 'Could not process file.',
+        })
       }
     }
   }

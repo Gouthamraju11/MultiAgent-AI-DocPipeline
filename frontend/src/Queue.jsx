@@ -34,7 +34,7 @@ export function Queue({ items, selected, select, remove, busy, retry }) {
       </div>
       <progress aria-label="Documents finished" value={done + failed} max={items.length} />
       <ol>
-        {items.map(({ id, file, status, error, result }, index) => (
+        {items.map(({ id, file, status, stage, error, result }, index) => (
           <li key={id} className={selected === id ? 'selected' : ''}>
             <button className="document" aria-pressed={selected === id} onClick={() => select(id)}>
               <span className="filetype">
@@ -44,6 +44,7 @@ export function Queue({ items, selected, select, remove, busy, retry }) {
                 <strong title={file.name}>{file.name}</strong>
                 <small>
                   #{index + 1} · {(file.size / 1024).toFixed(1)} KB
+                  {stage && ' · ' + stage}
                   {result && ' · ' + result.pipeline.agent1_classification.doc_type}
                 </small>
               </span>

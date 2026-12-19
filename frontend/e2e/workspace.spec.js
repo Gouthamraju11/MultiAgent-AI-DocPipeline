@@ -206,3 +206,12 @@ test('rejects an oversized selection without replacing the current queue', async
   await run(page).click()
   await expect(page.getByText('NS-2048')).toBeVisible()
 })
+
+test('one sample action exercises seven independent API jobs', async ({ page }) => {
+  await sample(page).selectOption('batch')
+  await page.getByRole('button', { name: 'Process 7 documents' }).click()
+  await expect(page.locator('.Passed')).toHaveCount(7)
+  await expect(page.getByLabel('Batch summary')).toContainText('7Passed')
+  await page.locator('.document').nth(2).click()
+  await expect(page.getByText('maya.chen@example.com', { exact: true })).toBeVisible()
+})

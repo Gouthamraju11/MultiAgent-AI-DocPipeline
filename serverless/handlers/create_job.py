@@ -9,6 +9,7 @@ import uuid
 from shared.aws import s3_client, table
 from shared.config import MAX_DOCUMENT_BYTES, document_bucket
 from shared.documents import SUPPORTED_EXTENSIONS
+from shared.identity import owner
 from shared.logging import log
 
 
@@ -21,12 +22,14 @@ def _response(status_code: int, body: dict) -> dict:
 
 
 def lambda_handler(event: dict, _context: object) -> dict:
+    actor = owner(event)
+    if not actor:
+        return _response(401, {"error": "Sign in to submit documents"})
     try:
         payload = json.loads(event.get("body") or "{}")
     except (TypeError, json.JSONDecodeError):
         return _response(400, {"error": "Request body must be valid JSON"})
 
-    # AWS handoff: bind intake to an authenticated owner before enabling /jobs.
     if not isinstance(payload, dict) or not isinstance(payload.get("filename"), str):
         return _response(400, {"error": "Provide a filename"})
     filename = os.path.basename(payload["filename"].replace("\\", "/")).strip()
@@ -38,6 +41,9 @@ def lambda_handler(event: dict, _context: object) -> dict:
     content_type = payload.get("content_type") or "application/octet-stream"
     if not isinstance(content_type, str) or not re.fullmatch(r"[ -~]{1,120}", content_type):
         return _response(400, {"error": "Invalid content type"})
+    size = payload.get("size_bytes")
+    if type(size) is not int or not 0 < size <= MAX_DOCUMENT_BYTES:
+        return _response(400, {"error": "Provide a valid file size in bytes"})
     stem = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.splitext(filename)[0])
     safe_name = stem[: 180 - len(extension)] + extension
     job_id = uuid.uuid4().hex
@@ -48,6 +54,8 @@ def lambda_handler(event: dict, _context: object) -> dict:
         Item={
             "job_id": job_id,
             "status": "AWAITING_UPLOAD",
+            "owner": actor,
+            "size_bytes": size,
             "filename": safe_name,
             "source_key": key,
             "created_at": now,
@@ -63,6 +71,8 @@ def lambda_handler(event: dict, _context: object) -> dict:
             "Bucket": document_bucket(),
             "Key": key,
             "ContentType": content_type,
+            "ContentLength": size,
+            "IfNoneMatch": "*",
             "ServerSideEncryption": "AES256",
         },
         ExpiresIn=900,
@@ -76,6 +86,7 @@ def lambda_handler(event: dict, _context: object) -> dict:
             "upload_url": upload_url,
             "upload_headers": {
                 "Content-Type": content_type,
+                "If-None-Match": "*",
                 "x-amz-server-side-encryption": "AES256",
             },
             "max_upload_bytes": MAX_DOCUMENT_BYTES,

@@ -47,6 +47,7 @@ function App() {
   const [items, setItems] = useState([])
   const [selected, setSelected] = useState(null)
   const nextId = useRef(0)
+  const textFile = useRef(null)
   const [text, setText] = useState('')
   const [dragging, setDragging] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -67,6 +68,9 @@ function App() {
       ? text.trim().length >= 10 && text.length <= MAX_CHARS
       : pending.length + failed.length > 0)
   const formats = extensions(health)
+  const reviewCount = items.filter((row) => row.status === 'Review').length
+  const passedCount = items.filter((row) => row.status === 'Passed').length
+  const problemCount = items.filter((row) => row.error).length
 
   useEffect(() => {
     let current = true
@@ -101,6 +105,7 @@ function App() {
 
   function reset() {
     clearOutput()
+    textFile.current = null
     setItems([])
     setSelected(null)
     setText('')
@@ -130,7 +135,18 @@ function App() {
     clearOutput()
     try {
       if (editing) {
-        setTextResult(await processDocument(health, null, text))
+        if (health.mode === 'queued' && textFile.current?.text !== text)
+          textFile.current = {
+            text,
+            file: new File([text], 'document.txt', { type: 'text/plain' }),
+          }
+        setTextResult(
+          await processDocument(
+            health,
+            health.mode === 'queued' ? textFile.current.file : null,
+            text
+          )
+        )
         return
       }
       const work = onlyId
@@ -153,6 +169,14 @@ function App() {
     }
   }
 
+  function actionLabel() {
+    if (busy) return 'Processing…'
+    if (editing || pending.length === 1 || !items.length) return 'Process document'
+    if (pending.length) return `Process ${pending.length} documents`
+    if (failed.length) return `Retry failed (${failed.length})`
+    return 'No pending files'
+  }
+
   return (
     <>
       <header>
@@ -171,7 +195,7 @@ function App() {
             {health?.mode === 'demo'
               ? 'API connected · Rules'
               : health?.llm_provider ?? 'Checking API…'}
-            {(health?.browser || error || failed.length) && (
+            {(health?.browser || error || failed.length > 0) && (
               <button
                 disabled={busy || !health}
                 onClick={() => {
@@ -202,6 +226,22 @@ function App() {
             {items.length > 1 ? 'New batch' : 'New document'}
           </button>
         </div>
+        {!editing && items.length > 1 && (
+          <section className="overview" aria-label="Batch summary">
+            {[
+              [items.length, 'Documents', 'file'],
+              [passedCount, 'Passed', 'check'],
+              [reviewCount, 'Need review', 'validate'],
+              [problemCount, 'Errors', 'warning'],
+            ].map(([count, label, icon]) => (
+              <div key={label}>
+                <Icon name={icon} size={19} />
+                <strong>{count}</strong>
+                <span>{label}</span>
+              </div>
+            ))}
+          </section>
+        )}
         <div className="workspace">
           <section className="panel input" aria-label="Source document">
             <div className="panel-heading">
@@ -212,12 +252,24 @@ function App() {
                 disabled={busy}
                 onChange={(event) => {
                   clearOutput()
+                  if (event.target.value === 'batch') {
+                    setMode('upload')
+                    selectFiles(
+                      Object.entries(EXAMPLES).map(
+                        ([type, value]) => new File([value], type + '.txt', { type: 'text/plain' })
+                      )
+                    )
+                    return
+                  }
                   setText(EXAMPLES[event.target.value])
                   setMode('text')
                 }}
               >
                 <option disabled value="">
                   Load sample
+                </option>
+                <option value="batch" disabled={!health}>
+                  Mixed batch (7 files)
                 </option>
                 {Object.keys(EXAMPLES).map((type) => (
                   <option key={type} value={type}>
@@ -333,19 +385,7 @@ function App() {
               </div>
             )}
             <button className="run" disabled={!ready || busy} onClick={() => run()}>
-              {busy
-                ? 'Processing…'
-                : editing
-                ? 'Process document'
-                : pending.length
-                ? pending.length === 1
-                  ? 'Process document'
-                  : `Process ${pending.length} documents`
-                : failed.length
-                ? `Retry failed (${failed.length})`
-                : items.length
-                ? 'No pending files'
-                : 'Process document'}
+              {actionLabel()}
               <Icon name="arrow" />
             </button>
             {!editing && (
@@ -354,6 +394,8 @@ function App() {
             <p className="privacy">
               {health?.browser
                 ? 'API unavailable. Files stay in this browser. Results need manual verification.'
+                : health?.mode === 'queued'
+                ? 'Files go to the configured cloud workspace for processing.'
                 : health?.mode === 'demo'
                 ? 'The API processes documents with rules. No external model is used.'
                 : health
@@ -374,7 +416,7 @@ function App() {
                   <div className="focus-file">
                     <Icon name="file" />
                     {current.file.name}
-                    <span>{current.status}</span>
+                    <span>{current.stage || current.status}</span>
                   </div>
                 )}
                 <Progress

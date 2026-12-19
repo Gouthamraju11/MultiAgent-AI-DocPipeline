@@ -3,6 +3,8 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci
 COPY . ./
+ARG VITE_JOBS_ENDPOINT
+ARG VITE_UPLOAD_ORIGIN
 RUN npm run build
 
 FROM nginx:1.27-alpine

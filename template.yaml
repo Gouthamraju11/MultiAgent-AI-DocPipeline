@@ -3,6 +3,13 @@ Transform: AWS::Serverless-2016-10-31
 Description: Event-driven document classification, extraction, and validation pipeline.
 
 Parameters:
+  # AWS handoff: supply the trusted identity provider at deploy time.
+  JwtIssuer:
+    Type: String
+    AllowedPattern: 'https://.+'
+  JwtAudience:
+    Type: String
+    MinLength: 1
   BedrockModelId:
     Type: String
     Default: amazon.nova-lite-v1:0
@@ -31,9 +38,17 @@ Resources:
   PipelineApi:
     Type: AWS::Serverless::HttpApi
     Properties:
+      Auth:
+        DefaultAuthorizer: DocumentUsers
+        Authorizers:
+          DocumentUsers:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Ref JwtIssuer
+              audience: [!Ref JwtAudience]
       CorsConfiguration:
         AllowOrigins: [!Ref AllowedOrigin]
-        AllowHeaders: [content-type]
+        AllowHeaders: [content-type, authorization]
         AllowMethods: [GET, POST, OPTIONS]
 
   JobsTable:
@@ -62,6 +77,12 @@ Resources:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: [!Ref AllowedOrigin]
+            AllowedMethods: [PUT]
+            AllowedHeaders: [content-type, if-none-match, x-amz-server-side-encryption]
+            MaxAge: 300
       BucketEncryption:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
@@ -111,7 +132,7 @@ Resources:
   ClassificationQueue:
     Type: AWS::SQS::Queue
     Properties:
-      VisibilityTimeout: 180
+      VisibilityTimeout: 720
       ReceiveMessageWaitTimeSeconds: 20
       SqsManagedSseEnabled: true
       RedrivePolicy:
@@ -121,7 +142,7 @@ Resources:
   ExtractionQueue:
     Type: AWS::SQS::Queue
     Properties:
-      VisibilityTimeout: 180
+      VisibilityTimeout: 720
       ReceiveMessageWaitTimeSeconds: 20
       SqsManagedSseEnabled: true
       RedrivePolicy:
@@ -131,7 +152,7 @@ Resources:
   ValidationQueue:
     Type: AWS::SQS::Queue
     Properties:
-      VisibilityTimeout: 180
+      VisibilityTimeout: 720
       ReceiveMessageWaitTimeSeconds: 20
       SqsManagedSseEnabled: true
       RedrivePolicy:
@@ -198,6 +219,10 @@ Resources:
           SOURCE_QUEUE_URL: !Ref ClassificationQueue
           NEXT_QUEUE_URL: !Ref ExtractionQueue
       Policies:
+        - Statement:
+            - Effect: Allow
+              Action: sqs:ChangeMessageVisibility
+              Resource: !GetAtt ClassificationQueue.Arn
         - DynamoDBCrudPolicy:
             TableName: !Ref JobsTable
         - S3CrudPolicy:
@@ -213,7 +238,7 @@ Resources:
           Type: SQS
           Properties:
             Queue: !GetAtt ClassificationQueue.Arn
-            BatchSize: 5
+            BatchSize: 1
             FunctionResponseTypes: [ReportBatchItemFailures]
 
   ExtractionFunction:
@@ -225,6 +250,10 @@ Resources:
           SOURCE_QUEUE_URL: !Ref ExtractionQueue
           NEXT_QUEUE_URL: !Ref ValidationQueue
       Policies:
+        - Statement:
+            - Effect: Allow
+              Action: sqs:ChangeMessageVisibility
+              Resource: !GetAtt ExtractionQueue.Arn
         - DynamoDBCrudPolicy:
             TableName: !Ref JobsTable
         - S3ReadPolicy:
@@ -240,7 +269,7 @@ Resources:
           Type: SQS
           Properties:
             Queue: !GetAtt ExtractionQueue.Arn
-            BatchSize: 5
+            BatchSize: 1
             FunctionResponseTypes: [ReportBatchItemFailures]
 
   ValidationFunction:
@@ -251,6 +280,10 @@ Resources:
         Variables:
           SOURCE_QUEUE_URL: !Ref ValidationQueue
       Policies:
+        - Statement:
+            - Effect: Allow
+              Action: sqs:ChangeMessageVisibility
+              Resource: !GetAtt ValidationQueue.Arn
         - DynamoDBCrudPolicy:
             TableName: !Ref JobsTable
         - Statement:
@@ -262,7 +295,7 @@ Resources:
           Type: SQS
           Properties:
             Queue: !GetAtt ValidationQueue.Arn
-            BatchSize: 5
+            BatchSize: 1
             FunctionResponseTypes: [ReportBatchItemFailures]
 
   ClassificationDLQAlarm:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import zipfile
 from pathlib import PurePosixPath
 
 from shared.config import MAX_DOCUMENT_BYTES
@@ -56,7 +57,17 @@ def _extract_pdf(content: bytes) -> str:
         reader = PdfReader(io.BytesIO(content))
         if reader.is_encrypted:
             raise DocumentError("Encrypted PDFs are not supported")
-        text = "\n".join(page.extract_text() or "" for page in reader.pages).strip()
+        if len(reader.pages) > 250:
+            raise DocumentError("PDFs are limited to 250 pages")
+        chunks = []
+        size = 0
+        for page in reader.pages:
+            value = page.extract_text() or ""
+            size += len(value)
+            if size > 100000:
+                raise DocumentError("PDF exceeds the queued text limit")
+            chunks.append(value)
+        text = "\n".join(chunks).strip()
     except DocumentError:
         raise
     except Exception as exc:
@@ -70,9 +81,21 @@ def _extract_docx(content: bytes) -> str:
     from docx import Document
 
     try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            if (
+                len(archive.filelist) > 2000
+                or sum(item.file_size for item in archive.filelist) > 40 * 1024 * 1024
+            ):
+                raise DocumentError("DOCX exceeds the expanded document limit")
         document = Document(io.BytesIO(content))
         paragraphs = [paragraph.text for paragraph in document.paragraphs if paragraph.text.strip()]
-        cells = [cell.text for table in document.tables for row in table.rows for cell in row.cells if cell.text.strip()]
+        cells = [
+            cell.text
+            for table in document.tables
+            for row in table.rows
+            for cell in row.cells
+            if cell.text.strip()
+        ]
         text = "\n".join([*paragraphs, *cells]).strip()
     except Exception as exc:
         raise DocumentError("The DOCX file is invalid or unreadable") from exc

@@ -1,3 +1,4 @@
+import { configuredJobs } from './jobs.js'
 import { readOffice } from './browserOffice.js'
 import { processInBrowser } from './browserPipeline.js'
 
@@ -54,6 +55,8 @@ async function request(path, options, timeout = 90000) {
 }
 
 export async function getHealth() {
+  const queued = configuredJobs()
+  if (queued) return queued
   const data = await request('/health', {}, 5000)
   if (
     data.status !== 'ok' ||
@@ -110,7 +113,7 @@ function validateResponse(data) {
   return data
 }
 
-export async function processDocument(health, file, text) {
+export async function processDocument(health, file, text, progress) {
   if (file) {
     const error = checkFile(file, health)
     if (error) throw new Error(error)
@@ -134,9 +137,10 @@ export async function processDocument(health, file, text) {
     }
     return processInBrowser(source, file?.name.split('.').pop().toLowerCase())
   }
-  // AWS handoff: a future job client should create an authenticated job,
-  // PUT the file with the returned headers, then poll until complete or failed.
-  // Normalize the final job to this same contract before updating the view.
+  if (health.mode === 'queued') {
+    const source = file || new File([text], 'document.txt', { type: 'text/plain' })
+    return validateResponse(await health.process(source, progress))
+  }
   const body = file ? new FormData() : JSON.stringify({ text })
   if (file) body.append('file', file)
   const data = await request(file ? '/process' : '/process-text', {

@@ -154,3 +154,16 @@ footer a { font-size: 13px; white-space: nowrap }
 .drop.compact button { margin-top:6px }
 @media(min-width:821px) { .output-wrap { position:sticky; top:18px } }
 @media(max-width:520px) { .filetype { display:none } .queue li { padding:6px 3px } }
+
+.overview { display:grid; grid-template-columns:repeat(4,1fr); gap:1px; background:var(--line); border:1px solid var(--line); border-radius:12px; overflow:hidden; margin-bottom:20px }
+.overview div { display:flex; align-items:center; gap:10px; background:white; padding:14px 20px; font-size:13px; color:var(--muted) }
+.overview svg { color:var(--accent) }
+.overview div:nth-child(2) svg { color:#168260 }
+.overview div:nth-child(3) svg { color:#9a6100 }
+.overview div:last-child svg { color:#a43728 }
+.overview strong { font-size:21px; font-variant-numeric:tabular-nums; color:#192339 }
+@media(max-width:760px) {
+  .overview { grid-template-columns:repeat(2,1fr); margin-bottom:14px }
+  .overview div { gap:7px; padding:8px 12px; font-size:12px }
+  .overview strong { font-size:17px }
+}
