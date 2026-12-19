@@ -11,6 +11,7 @@ from shared.json_tools import message_text, parse_json_object
 
 @lru_cache(maxsize=1)
 def _model():
+    # AWS handoff: confirm model access and region before enabling inference.
     from langchain_aws import ChatBedrockConverse
 
     return ChatBedrockConverse(

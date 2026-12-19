@@ -39,7 +39,12 @@ class OllamaProvider:
 
     def complete(self, prompt: str) -> str:
         payload = json.dumps(
-            {"model": self.model, "prompt": prompt, "stream": False, "options": {"temperature": 0.1}}
+            {
+                "model": self.model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"temperature": 0.1},
+            }
         ).encode()
         request = urllib.request.Request(
             f"{self.base_url}/api/generate",
@@ -104,7 +109,9 @@ class AnthropicProvider:
             temperature=0.1,
             messages=[{"role": "user", "content": prompt}],
         )
-        return "".join(block.text for block in message.content if getattr(block, "type", "") == "text")
+        return "".join(
+            block.text for block in message.content if getattr(block, "type", "") == "text"
+        )
 
 
 def _ollama_available(settings: Settings) -> bool:
@@ -132,7 +139,11 @@ def build_provider(settings: Settings) -> LLMProvider:
     if selected == "ollama":
         if not _ollama_available(settings):
             raise RuntimeError(f"Ollama is not reachable at {settings.ollama_url}")
-        return OllamaProvider(settings.ollama_url, settings.ollama_model, settings.llm_timeout_seconds)
+        return OllamaProvider(
+            settings.ollama_url, settings.ollama_model, settings.llm_timeout_seconds
+        )
+    # AWS handoff: the existing Bedrock adapter is explicit-only. Verify the
+    # model ID, IAM role, region and data policy before enabling this path.
     if selected == "bedrock":
         if not _aws_is_configured():
             raise RuntimeError("AWS credentials are required when LLM_PROVIDER=bedrock")
@@ -143,9 +154,8 @@ def build_provider(settings: Settings) -> LLMProvider:
         return AnthropicProvider(settings.anthropic_model)
 
     if _ollama_available(settings):
-        return OllamaProvider(settings.ollama_url, settings.ollama_model, settings.llm_timeout_seconds)
-    if _aws_is_configured():
-        return BedrockProvider(settings.aws_region, settings.bedrock_model_id)
-    if os.getenv("ANTHROPIC_API_KEY"):
-        return AnthropicProvider(settings.anthropic_model)
+        return OllamaProvider(
+            settings.ollama_url, settings.ollama_model, settings.llm_timeout_seconds
+        )
+    # Ambient cloud credentials must never change where documents are sent.
     return DeterministicProvider()

@@ -4,7 +4,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-DocumentType = Literal["invoice", "contract", "receipt", "form", "report", "letter", "resume", "unknown"]
+from app.extractors import MAX_TEXT_CHARS
+
+DocumentType = Literal[
+    "invoice", "contract", "receipt", "form", "report", "letter", "resume", "unknown"
+]
 
 
 class Classification(BaseModel):
@@ -37,12 +41,12 @@ class ProcessResponse(BaseModel):
 
 
 class TextRequest(BaseModel):
-    text: str = Field(min_length=10, max_length=200_000)
+    text: str = Field(min_length=10, max_length=MAX_TEXT_CHARS)
 
     @field_validator("text")
     @classmethod
     def reject_blank_text(cls, value: str) -> str:
-        if len(value.strip()) < 10:
+        if len(value.strip()) < 10 or "\x00" in value:
             raise ValueError("text must contain at least 10 non-whitespace characters")
         return value
 

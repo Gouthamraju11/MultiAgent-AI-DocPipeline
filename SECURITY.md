@@ -14,3 +14,9 @@ Please report security issues privately through GitHub's **Report a vulnerabilit
 - Unknown or invalid documents require human review and are never silently approved.
 
 Do not use the application as the sole decision-maker for financial, legal, medical, employment, or other high-impact workflows.
+
+## Deployment boundary
+
+The default Compose port is bound to loopback. The synchronous API is intended for a trusted local environment. Before exposing it to other users, require authentication, authorization, rate limiting, TLS and resource isolation for document parsing. CORS alone cannot enforce access control. Keep downloaded JSON and source documents out of logs and issue reports.
+
+The queued handlers and SAM template are separate from the local application. They still require identity and ownership checks before public use. See the [AWS handoff](README.md#aws-handoff).
