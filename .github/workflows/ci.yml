@@ -20,6 +20,30 @@ jobs:
       - run: ruff check backend serverless tests test_pipeline.py
       - run: pytest
 
+  serverless:
+    runs-on: ubuntu-latest
+    env:
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: serverless/requirements.txt
+      - run: python -m pip install -r serverless/requirements.txt
+      - run: python -m pip check
+      - name: Check Lambda imports without creating cloud clients
+        working-directory: serverless
+        run: |
+          python - <<'PYTHON'
+          import boto3, docx, pypdf
+          from langchain_aws import ChatBedrockConverse
+          from handlers import classify, create_job, extract, get_job, validate
+          PYTHON
+      - run: python -m pip install pytest PyYAML
+      - run: python -m pytest --noconftest tests/test_serverless.py tests/test_job_workflow.py
+
   frontend:
     runs-on: ubuntu-latest
     defaults:
@@ -33,5 +57,29 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - run: python -m pip install -r ../backend/requirements.txt
+      - run: npm test
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
       - run: npm audit --audit-level=high
-      - run: npm run build
+
+  containers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker compose up --build --wait --wait-timeout 120
+      - name: Check the UI and process a document through Nginx
+        run: |
+          curl --retry 5 --retry-connrefused -fsS http://127.0.0.1:8080/ | grep 'id="root"'
+          curl -fsS http://127.0.0.1:8080/api/health | jq -e '.mode == "demo"'
+          curl -fsS http://127.0.0.1:8080/api/process-text \
+            -H 'Content-Type: application/json' \
+            -d '{"text":"INVOICE\nVendor: Atlas\nInvoice Number: A-071\nTotal: $30.00"}' |
+            jq -e '.pipeline | .agent2_extraction.invoice_number == "A-071" and .agent3_validation.valid'
+      - if: always()
+        run: docker compose down
