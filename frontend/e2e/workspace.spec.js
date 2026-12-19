@@ -172,7 +172,7 @@ test('offline PDF, Word and Excel previews never upload documents', async ({ pag
     return route.abort()
   })
   await page.reload()
-  await expect(page.getByText('Browser only', { exact: true })).toBeVisible()
+  await expect(page.locator('.connection')).toContainText('Browser only')
   await page.setViewportSize({ width: 375, height: 812 })
   await input(page).setInputFiles(
     ['pdf', 'docx', 'xlsx'].map((ext, i) => ({
@@ -191,4 +191,18 @@ test('offline PDF, Word and Excel previews never upload documents', async ({ pag
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
     true
   )
+})
+
+test('rejects an oversized selection without replacing the current queue', async ({ page }) => {
+  const file = {
+    name: 'invoice.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from(EXAMPLES.invoice),
+  }
+  await input(page).setInputFiles(file)
+  await input(page).setInputFiles(Array(25).fill(file))
+  await expect(page.getByRole('alert')).toContainText('No files were added')
+  await expect(page.locator('.document')).toHaveCount(1)
+  await run(page).click()
+  await expect(page.getByText('NS-2048')).toBeVisible()
 })
