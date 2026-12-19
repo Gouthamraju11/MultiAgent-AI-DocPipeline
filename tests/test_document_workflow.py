@@ -10,51 +10,8 @@ from unittest.mock import Mock
 import pytest
 from app.api import create_app
 from app.providers import build_provider
-from docx import Document
+from document_samples import INVOICE, docx, pdf
 from fastapi.testclient import TestClient
-from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
-
-INVOICE = "INVOICE\nVendor: Atlas Labs\nInvoice Number: A-42\nTotal Due: $1,234.56"
-
-
-def pdf(text="", encrypted=False):
-    writer = PdfWriter()
-    page = writer.add_blank_page(width=600, height=800)
-    if text:
-        font = DictionaryObject(
-            {
-                NameObject("/Type"): NameObject("/Font"),
-                NameObject("/Subtype"): NameObject("/Type1"),
-                NameObject("/BaseFont"): NameObject("/Helvetica"),
-            }
-        )
-        page[NameObject("/Resources")] = DictionaryObject(
-            {
-                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font}),
-            }
-        )
-        stream = DecodedStreamObject()
-        lines = " ".join(f"({line}) Tj T*" for line in text.splitlines())
-        stream.set_data(f"BT /F1 12 Tf 16 TL 30 750 Td {lines} ET".encode())
-        page[NameObject("/Contents")] = writer._add_object(stream)
-    if encrypted:
-        writer.encrypt("test-only")
-    output = io.BytesIO()
-    writer.write(output)
-    return output.getvalue()
-
-
-def docx():
-    document = Document()
-    document.add_heading("INVOICE")
-    table = document.add_table(rows=0, cols=2)
-    for line in INVOICE.splitlines()[1:]:
-        cells = table.add_row().cells
-        cells[0].text, cells[1].text = line.split(": ")
-    output = io.BytesIO()
-    document.save(output)
-    return output.getvalue()
 
 
 @pytest.mark.parametrize(

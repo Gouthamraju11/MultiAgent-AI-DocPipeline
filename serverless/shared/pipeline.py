@@ -113,6 +113,7 @@ def validate(extracted: dict[str, Any], doc_type: str) -> dict[str, Any]:
         field
         for field in REQUIRED_FIELDS.get(doc_type, ())
         if extracted.get(field) in (None, "", [], {})
+        or (isinstance(extracted.get(field), str) and not extracted[field].strip())
     ]
     deterministic_issues = [f"Required field is missing: {field}" for field in missing]
     if doc_type == "contract":
@@ -156,5 +157,7 @@ def validate(extracted: dict[str, Any], doc_type: str) -> dict[str, Any]:
         "issues": issues,
         "warnings": list(dict.fromkeys(str(value) for value in warnings)),
         "human_review_required": needs_review,
-        "review_reason": issues[0] if issues else output.get("review_reason"),
+        "review_reason": issues[0]
+        if issues
+        else (str(output.get("review_reason") or "")[:500] or None),
     }

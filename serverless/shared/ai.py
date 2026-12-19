@@ -12,12 +12,15 @@ from shared.json_tools import message_text, parse_json_object
 @lru_cache(maxsize=1)
 def _model():
     # AWS handoff: confirm model access and region before enabling inference.
+    from botocore.config import Config
     from langchain_aws import ChatBedrockConverse
 
     return ChatBedrockConverse(
         model=bedrock_model_id(),
         temperature=0,
         max_tokens=2048,
+        # Leave room for three bounded attempts and the state write before timeout.
+        config=Config(connect_timeout=3, read_timeout=28, retries={"total_max_attempts": 1}),
     )
 
 

@@ -66,10 +66,9 @@ def test_dynamo_conversion_is_recursive() -> None:
 
 
 def test_batch_handler_reports_only_failed_records(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("shared.aws.fail_job", lambda *_args: None)
     monkeypatch.setattr("shared.aws.extend_visibility", lambda *_args: None)
 
-    def processor(payload: dict) -> None:
+    def processor(payload: dict, delivery) -> None:
         if payload["job_id"] == "bad":
             raise RuntimeError("retry me")
 
@@ -108,3 +107,13 @@ def test_sam_template_contains_resume_architecture() -> None:
     assert "bedrock:InvokeModel" in template
     assert "Tracing: Active" in template
     assert template.count("Type: AWS::CloudWatch::Alarm") == 3
+
+
+def test_queued_deployment_guards():
+    template = (Path(__file__).parents[1] / "template.yaml").read_text()
+    assert "DefaultAuthorizer: DocumentUsers" in template
+    assert "JwtConfiguration:" in template
+    assert template.count("BatchSize: 1") == 3
+    assert template.count("sqs:ChangeMessageVisibility") == 3
+    assert template.count("maxReceiveCount: 4") == 3
+    assert "AllowedMethods: [PUT]" in template

@@ -6,7 +6,7 @@ export default defineConfig({
   use: { baseURL: 'http://127.0.0.1:4173', browserName: 'chromium' },
   webServer: [
     {
-      command: 'python -m uvicorn main:app --app-dir ../backend --host 127.0.0.1 --port 8173',
+      command: 'cd .. && python -m uvicorn main:app --app-dir backend --host 127.0.0.1 --port 8173',
       env: { LLM_PROVIDER: 'mock', MAX_UPLOAD_MB: '1' },
       url: 'http://127.0.0.1:8173/health',
     },

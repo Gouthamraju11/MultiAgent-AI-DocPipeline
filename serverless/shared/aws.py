@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import unquote_plus
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 from shared.config import MAX_DOCUMENT_BYTES, document_bucket, table_name
 from shared.logging import log
@@ -25,7 +26,13 @@ def table():
 
 @lru_cache(maxsize=1)
 def s3_client():
-    return boto3.client("s3")
+    return boto3.client(
+        "s3",
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "virtual", "us_east_1_regional_endpoint": "regional"},
+        ),
+    )
 
 
 @lru_cache(maxsize=1)
@@ -35,10 +42,6 @@ def sqs_client():
 
 def get_job(job_id: str) -> dict[str, Any]:
     return table().get_item(Key={"job_id": job_id}, ConsistentRead=True).get("Item", {})
-
-
-def stage_output(job_id: str, output_field: str) -> object | None:
-    return get_job(job_id).get(output_field)
 
 
 def to_dynamo(value: object) -> object:
@@ -52,74 +55,125 @@ def to_dynamo(value: object) -> object:
     return value
 
 
-def mark_stage_running(job_id: str, stage: str, output_field: str) -> bool:
-    """Return False when this stage was already committed by an earlier delivery."""
+def save_job(job: dict, *, claim: tuple[str, str] | None = None) -> None:
+    """Fence the entire transition with a revision, including errors and dispatch receipts."""
+    revision = int(job.get("revision", 0))
+    now = int(time.time())
+    names = {"#rev": "revision"}
+    values = {":now": now}
+    guard = "attribute_exists(job_id) AND expires_at > :now AND "
+    if revision:
+        guard += "#rev = :expected"
+        values[":expected"] = revision
+    else:
+        guard += "attribute_not_exists(#rev)"
+    if claim:
+        stage, message_id = claim
+        names["#message"] = f"{stage}_completed_message"
+        values[":id"] = message_id
+        guard += " AND (attribute_not_exists(#message) OR #message <> :id)"
+    table().put_item(
+        Item=to_dynamo({**job, "revision": revision + 1, "updated_at": now}),
+        ConditionExpression=guard,
+        ExpressionAttributeNames=names,
+        ExpressionAttributeValues=values,
+    )
+    job["revision"] = revision + 1
+
+
+# The lease outlives the 120 s worker but expires before normal redelivery.
+LEASE_SECONDS = 135
+STAGES = {
+    "classify": ("classification", "EXTRACTION_QUEUED"),
+    "extract": ("extraction", "VALIDATION_QUEUED"),
+    "validate": ("validation", "COMPLETE"),
+}
+
+
+def run_stage(job_id, stage, delivery, compute):
+    """Persist the next message alongside the result. Redelivery resumes unsent work."""
+    field, next_status = STAGES[stage]
+    job = get_job(job_id)
+    now = int(time.time())
+    if not job or job.get("expires_at", 0) <= now:
+        raise ValueError("Missing or expired job")
+    message_id, final = delivery
+    pending = job.get("pending_stage")
+    forwarding = pending == stage
+    if field in job and not forwarding:
+        log("duplicate_delivery", job_id=job_id, stage=stage, message_id=message_id)
+        return
+    prerequisite = {"extract": "classification", "validate": "extraction"}.get(stage)
+    if prerequisite and prerequisite not in job:
+        raise ValueError("Out-of-order job")
+    # A downstream consumer can arrive before the sender records its receipt.
+    # Its claim proves the prior send succeeded and supersedes that receipt.
+    if job.get("lease_until", 0) > now and job.get("active_stage") == stage:
+        raise RuntimeError("Stage is already in progress")
+    if not forwarding:
+        job.pop("pending_stage", None)
+    job.update(
+        active_stage=stage,
+        lease_until=now + LEASE_SECONDS,
+        status=next_status if forwarding else f"{stage.upper()}_RUNNING",
+    )
+    job[stage + "_attempts"] = job.get(stage + "_attempts", 0) + 1
+    job.pop("last_error", None)
+    job.pop("failed_stage", None)
+    save_job(job, claim=None if forwarding else (stage, message_id))
     try:
-        table().update_item(
-            Key={"job_id": job_id},
-            UpdateExpression="SET #status=:status, updated_at=:now ADD #attempts :one",
-            ConditionExpression="attribute_exists(job_id) AND attribute_not_exists(#output) AND expires_at > :now",
-            ExpressionAttributeNames={
-                "#status": "status",
-                "#attempts": f"{stage}_attempts",
-                "#output": output_field,
-            },
-            ExpressionAttributeValues={
-                ":status": f"{stage.upper()}_RUNNING",
-                ":now": int(time.time()),
-                ":one": 1,
-            },
-        )
-        return True
-    except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-            log("duplicate_delivery", job_id=job_id, stage=stage)
-            return False
+        if not forwarding:
+            output = compute(job)
+            result = {
+                **job,
+                field: output,
+                "status": next_status,
+                stage + "_completed_message": message_id,
+                "audit_trail": [
+                    *job.get("audit_trail", []),
+                    {
+                        "stage": stage,
+                        "status": "complete",
+                        "at": int(time.time()),
+                        "message_id": message_id,
+                    },
+                ],
+            }
+            if stage == "validate":
+                result.pop("lease_until")
+                result.pop("active_stage")
+            else:
+                result["pending_stage"] = stage
+            save_job(result)
+            job = result
+        if stage != "validate":
+            send(os.environ["NEXT_QUEUE_URL"], {"job_id": job_id, "correlation_id": job_id})
+            for key in ("pending_stage", "lease_until", "active_stage"):
+                job.pop(key)
+            try:
+                save_job(job)
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                    raise
+                # The downstream claim advanced the revision.
+    except Exception as exc:
+        # Never save a partial output or advance a newer worker's revision.
+        failed = {
+            **job,
+            "last_error": type(exc).__name__,
+            "failed_stage": stage,
+            "status": "FAILED" if final else f"{stage.upper()}_RETRYING",
+        }
+        if field in job and stage != "validate":
+            failed["pending_stage"] = stage
+        failed.pop("lease_until", None)
+        failed.pop("active_stage", None)
+        try:
+            save_job(failed)
+        except Exception as state_error:
+            log("failure_state_write_failed", job_id=job_id, error=type(state_error).__name__)
         raise
-
-
-def complete_stage(
-    job_id: str, stage: str, output_field: str, output: object, next_status: str
-) -> None:
-    event = {"stage": stage, "status": "complete", "at": int(time.time())}
-    table().update_item(
-        Key={"job_id": job_id},
-        # A worker may finish after another delivery has committed the stage.
-        ConditionExpression="attribute_exists(job_id) AND attribute_not_exists(#output) AND expires_at > :now",
-        UpdateExpression="SET #output=:output, #status=:status, updated_at=:now, audit_trail=list_append(if_not_exists(audit_trail,:empty),:event) REMOVE last_error, failed_stage",
-        ExpressionAttributeNames={"#output": output_field, "#status": "status"},
-        ExpressionAttributeValues={
-            ":output": to_dynamo(output),
-            ":status": next_status,
-            ":now": int(time.time()),
-            ":empty": [],
-            ":event": [event],
-        },
-    )
-
-
-def fail_job(job_id: str, stage: str, error: Exception, final: bool = False) -> None:
-    safe_message = type(error).__name__
-    table().update_item(
-        Key={"job_id": job_id},
-        # Stale retries must never move an already completed job backwards.
-        ConditionExpression="attribute_exists(job_id) AND expires_at > :now AND #status IN (:running, :retrying, :queued)",
-        UpdateExpression="SET #status=:status, last_error=:error, failed_stage=:stage, updated_at=:now",
-        ExpressionAttributeNames={"#status": "status"},
-        ExpressionAttributeValues={
-            ":status": "FAILED" if final else f"{stage.upper()}_RETRYING",
-            ":running": f"{stage.upper()}_RUNNING",
-            ":retrying": f"{stage.upper()}_RETRYING",
-            ":queued": {
-                "classify": "EXTRACTION_QUEUED",
-                "extract": "VALIDATION_QUEUED",
-                "validate": "VALIDATION_QUEUED",
-            }[stage],
-            ":error": safe_message,
-            ":stage": stage,
-            ":now": int(time.time()),
-        },
-    )
+    log("stage_complete", stage=stage, job_id=job_id, message_id=message_id)
 
 
 def send(queue_url: str, payload: dict[str, Any]) -> None:
@@ -136,8 +190,8 @@ def send(queue_url: str, payload: dict[str, Any]) -> None:
     )
 
 
-def put_text(job_id: str, text: str) -> str:
-    key = f"artifacts/{job_id}/source.txt"
+def put_text(job_id: str, text: str, revision: int) -> str:
+    key = f"artifacts/{job_id}/{revision}/source.txt"
     s3_client().put_object(
         Bucket=document_bucket(),
         Key=key,
@@ -201,7 +255,8 @@ def batch_handler(event: dict[str, Any], stage: str, processor) -> dict[str, lis
         for payload in payloads:
             job_id = str(payload.get("job_id") or _s3_job_id(payload) or "unknown")
             try:
-                processor(payload)
+                count = int(record.get("attributes", {}).get("ApproximateReceiveCount", "1"))
+                processor(payload, (message_id, count >= 4))
             except Exception as exc:
                 failed = True
                 log(
@@ -211,18 +266,6 @@ def batch_handler(event: dict[str, Any], stage: str, processor) -> dict[str, lis
                     message_id=message_id,
                     error=type(exc).__name__,
                 )
-                if job_id != "unknown":
-                    try:
-                        count = int(
-                            record.get("attributes", {}).get("ApproximateReceiveCount", "1")
-                        )
-                        fail_job(job_id, stage, exc, count >= 4)  # template.yaml maxReceiveCount
-                    except Exception as state_error:
-                        log(
-                            "failure_state_write_failed",
-                            job_id=job_id,
-                            error=type(state_error).__name__,
-                        )
         if failed:
             try:
                 extend_visibility(record)

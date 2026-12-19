@@ -95,6 +95,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return HealthResponse(
             llm_provider=provider.name,
             mode="demo" if provider.is_demo else "llm",
+            extensions=sorted(ext[1:] for ext in SUPPORTED_EXTENSIONS),
             max_upload_mb=max(1, (resolved.max_upload_bytes + 1024 * 1024 - 1) // (1024 * 1024)),
         )
 

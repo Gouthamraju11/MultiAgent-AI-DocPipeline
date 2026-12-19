@@ -1,3 +1,5 @@
+import { configuredJobs } from './jobs.js'
+import { readOffice } from './browserOffice.js'
 import { processInBrowser } from './browserPipeline.js'
 
 export const API = (import.meta.env?.VITE_API_URL || '/api').replace(/\/$/, '')
@@ -6,15 +8,19 @@ export const MAX_CHARS = 200000
 
 export function extensions(health) {
   const text = ['txt', 'md', 'json', 'csv']
-  return health?.browser ? text : ['pdf', 'docx', ...text]
+  const formats = ['pdf', 'docx', 'xlsx', 'doc', 'xls', ...text]
+  if (health?.browser) return ['pdf', 'docx', 'xlsx', ...text]
+  return formats.filter((ext) =>
+    health?.extensions ? health.extensions.includes(ext) : !['doc', 'xls', 'xlsx'].includes(ext)
+  )
 }
 
 export function checkFile(file, health) {
   const ext = file.name.match(/\.([^.]+)$/)?.[1].toLowerCase()
   if (!extensions(health).includes(ext)) {
-    return health?.browser
-      ? 'Browser mode accepts TXT, MD, JSON and CSV. Reconnect the API for PDF or DOCX.'
-      : 'Unsupported file type. Choose a format listed below.'
+    if (ext === 'doc' || ext === 'xls')
+      return 'Reconnect the full API or save the file as DOCX or XLSX.'
+    return 'Unsupported file type. Choose a listed format.'
   }
   if (!file.size) return 'This file is empty. Choose a document with readable text.'
   if (file.size > (health?.max_upload_mb ?? 10) * 1024 ** 2) return 'File exceeds the upload limit.'
@@ -49,6 +55,8 @@ async function request(path, options, timeout = 90000) {
 }
 
 export async function getHealth() {
+  const queued = configuredJobs()
+  if (queued) return queued
   const data = await request('/health', {}, 5000)
   if (
     data.status !== 'ok' ||
@@ -59,7 +67,12 @@ export async function getHealth() {
   ) {
     throw new Error('Unexpected API health response.')
   }
-  return { llm_provider: data.llm_provider, mode: data.mode, max_upload_mb: data.max_upload_mb }
+  return {
+    ...(Array.isArray(data.extensions) && { extensions: data.extensions }),
+    llm_provider: data.llm_provider,
+    mode: data.mode,
+    max_upload_mb: data.max_upload_mb,
+  }
 }
 
 function validateResponse(data) {
@@ -100,7 +113,7 @@ function validateResponse(data) {
   return data
 }
 
-export async function processDocument(health, file, text) {
+export async function processDocument(health, file, text, progress) {
   if (file) {
     const error = checkFile(file, health)
     if (error) throw new Error(error)
@@ -108,17 +121,26 @@ export async function processDocument(health, file, text) {
   if (health.browser) {
     let source = text
     if (file) {
-      try {
-        source = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer())
-      } catch {
-        throw new Error('Choose a readable UTF-8 file.')
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      const ext = file.name.split('.').pop().toLowerCase()
+      if (ext === 'pdf') {
+        const { readPdf } = await import('./browserPdf.js')
+        source = await readPdf(bytes)
+      } else if (ext === 'docx' || ext === 'xlsx') source = readOffice(bytes, ext)
+      else {
+        try {
+          source = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+        } catch {
+          throw new Error('Choose a readable UTF-8 file.')
+        }
       }
     }
     return processInBrowser(source, file?.name.split('.').pop().toLowerCase())
   }
-  // AWS handoff: a future job client should create an authenticated job,
-  // PUT the file with the returned headers, then poll until complete or failed.
-  // Normalize the final job to this same contract before updating the view.
+  if (health.mode === 'queued') {
+    const source = file || new File([text], 'document.txt', { type: 'text/plain' })
+    return validateResponse(await health.process(source, progress))
+  }
   const body = file ? new FormData() : JSON.stringify({ text })
   if (file) body.append('file', file)
   const data = await request(file ? '/process' : '/process-text', {
