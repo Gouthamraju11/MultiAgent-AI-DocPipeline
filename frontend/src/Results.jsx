@@ -29,18 +29,18 @@ function FieldValue({ value, depth = 0 }) {
   ))
 }
 
-function download(result) {
+export function download(result, filename) {
   const url = URL.createObjectURL(
     new Blob([JSON.stringify(result, null, 2)], { type: 'application/json' })
   )
   const link = document.createElement('a')
   link.href = url
-  link.download = `docpipeline-${result.job_id}.json`
+  link.download = filename || `docpipeline-${result.job_id}.json`
   link.click()
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-export function Results({ result }) {
+export function Results({ result, filename }) {
   const [raw, setRaw] = useState(false)
   const {
     agent1_classification: type,
@@ -68,6 +68,12 @@ export function Results({ result }) {
           Export JSON
         </button>
       </div>
+      {filename && (
+        <p className="result-source">
+          <Icon name="file" />
+          {filename}
+        </p>
+      )}
       <div className={review ? 'verdict review' : 'verdict'} role="status">
         <Icon name={review ? 'warning' : 'check'} />
         <div>

@@ -1,3 +1,4 @@
+import { readOffice } from './browserOffice.js'
 import { processInBrowser } from './browserPipeline.js'
 
 export const API = (import.meta.env?.VITE_API_URL || '/api').replace(/\/$/, '')
@@ -6,15 +7,19 @@ export const MAX_CHARS = 200000
 
 export function extensions(health) {
   const text = ['txt', 'md', 'json', 'csv']
-  return health?.browser ? text : ['pdf', 'docx', ...text]
+  const formats = ['pdf', 'docx', 'xlsx', 'doc', 'xls', ...text]
+  if (health?.browser) return ['pdf', 'docx', 'xlsx', ...text]
+  return formats.filter((ext) =>
+    health?.extensions ? health.extensions.includes(ext) : !['doc', 'xls', 'xlsx'].includes(ext)
+  )
 }
 
 export function checkFile(file, health) {
   const ext = file.name.match(/\.([^.]+)$/)?.[1].toLowerCase()
   if (!extensions(health).includes(ext)) {
-    return health?.browser
-      ? 'Browser mode accepts TXT, MD, JSON and CSV. Reconnect the API for PDF or DOCX.'
-      : 'Unsupported file type. Choose a format listed below.'
+    if (ext === 'doc' || ext === 'xls')
+      return 'Reconnect the full API or save the file as DOCX or XLSX.'
+    return 'Unsupported file type. Choose a listed format.'
   }
   if (!file.size) return 'This file is empty. Choose a document with readable text.'
   if (file.size > (health?.max_upload_mb ?? 10) * 1024 ** 2) return 'File exceeds the upload limit.'
@@ -59,7 +64,12 @@ export async function getHealth() {
   ) {
     throw new Error('Unexpected API health response.')
   }
-  return { llm_provider: data.llm_provider, mode: data.mode, max_upload_mb: data.max_upload_mb }
+  return {
+    ...(Array.isArray(data.extensions) && { extensions: data.extensions }),
+    llm_provider: data.llm_provider,
+    mode: data.mode,
+    max_upload_mb: data.max_upload_mb,
+  }
 }
 
 function validateResponse(data) {
@@ -108,10 +118,18 @@ export async function processDocument(health, file, text) {
   if (health.browser) {
     let source = text
     if (file) {
-      try {
-        source = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer())
-      } catch {
-        throw new Error('Choose a readable UTF-8 file.')
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      const ext = file.name.split('.').pop().toLowerCase()
+      if (ext === 'pdf') {
+        const { readPdf } = await import('./browserPdf.js')
+        source = await readPdf(bytes)
+      } else if (ext === 'docx' || ext === 'xlsx') source = readOffice(bytes, ext)
+      else {
+        try {
+          source = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+        } catch {
+          throw new Error('Choose a readable UTF-8 file.')
+        }
       }
     }
     return processInBrowser(source, file?.name.split('.').pop().toLowerCase())

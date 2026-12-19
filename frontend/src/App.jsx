@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { LOCAL, MAX_CHARS, checkFile, extensions, getHealth, processDocument } from './client.js'
+import { LOCAL, MAX_CHARS, extensions, getHealth, processDocument } from './client.js'
 import { EXAMPLES } from './examples.js'
 import { Icon } from './Icon.jsx'
 import { Results } from './Results.jsx'
+import { MAX_FILES, CONCURRENCY, prepare, processBatch } from './batch.js'
+import { Queue } from './Queue.jsx'
 import './App.css'
 
 const stages = [
@@ -42,21 +44,28 @@ function Progress({ busy, error, ready }) {
 
 function App() {
   const [mode, setMode] = useState('upload')
-  const [file, setFile] = useState(null)
+  const [items, setItems] = useState([])
+  const [selected, setSelected] = useState(null)
+  const nextId = useRef(0)
   const [text, setText] = useState('')
   const [dragging, setDragging] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState(null)
+  const [textResult, setTextResult] = useState(null)
   const [error, setError] = useState('')
   const [health, setHealth] = useState(null)
   const [attempt, setAttempt] = useState(0)
   const picker = useRef(null)
   const output = useRef(null)
   const editing = mode === 'text'
-  const fileProblem = file && health && !editing ? checkFile(file, health) : ''
+  const current = items.find((item) => item.id === selected) || items[0]
+  const result = editing ? textResult : current?.result
+  const pending = items.filter((item) => item.status === 'Ready')
+  const failed = items.filter((item) => item.status === 'Failed')
   const ready =
     health &&
-    (editing ? text.trim().length >= 10 && text.length <= MAX_CHARS : !!file && !fileProblem)
+    (editing
+      ? text.trim().length >= 10 && text.length <= MAX_CHARS
+      : pending.length + failed.length > 0)
   const formats = extensions(health)
 
   useEffect(() => {
@@ -64,7 +73,12 @@ function App() {
     getHealth()
       .catch(() => LOCAL)
       .then((data) => {
-        if (current) setHealth(data)
+        if (current) {
+          setHealth(data)
+          setItems((rows) =>
+            rows.map((row) => (row.result ? row : prepare(row.id, row.file, data)))
+          )
+        }
       })
     return () => {
       current = false
@@ -72,36 +86,66 @@ function App() {
   }, [attempt])
 
   useEffect(() => {
-    if (result && window.matchMedia('(max-width: 820px)').matches) output.current.scrollIntoView()
+    if (
+      result &&
+      (editing || items.length === 1) &&
+      window.matchMedia('(max-width: 820px)').matches
+    )
+      output.current.scrollIntoView()
   }, [result])
 
   function clearOutput() {
-    setResult(null)
+    setTextResult(null)
     setError('')
   }
 
   function reset() {
     clearOutput()
-    setFile(null)
+    setItems([])
+    setSelected(null)
     setText('')
     setMode('upload')
   }
 
   function selectFiles(files) {
-    if (busy || !files.length) return
-    clearOutput()
-    const problem =
-      files.length !== 1 ? 'Select one document at a time.' : checkFile(files[0], health)
-    setFile(problem ? null : files[0])
-    setError(problem)
+    if (!health || busy || !files.length) return
+    if (items.length + files.length > MAX_FILES) {
+      setError(`Choose up to ${MAX_FILES} files in total. No files were added.`)
+      return
+    }
+    setError('')
+    const rows = Array.from(files, (file) => prepare(++nextId.current, file, health))
+    setItems([...items, ...rows])
+    setSelected((rows.find((row) => !row.error) || rows[0]).id)
   }
 
-  async function run() {
-    if (!ready || busy) return
+  function remove(id) {
+    setItems(items.filter((item) => item.id !== id))
+    setError('')
+  }
+
+  async function run(onlyId) {
+    if (busy || !ready) return
     setBusy(true)
     clearOutput()
     try {
-      setResult(await processDocument(health, editing ? null : file, text))
+      if (editing) {
+        setTextResult(await processDocument(health, null, text))
+        return
+      }
+      const work = onlyId
+        ? failed.filter((row) => row.id === onlyId)
+        : pending.length
+        ? pending
+        : failed
+      const ids = new Set(work.map((row) => row.id))
+      setSelected(work[0].id)
+      setItems((rows) =>
+        rows.map((row) => (ids.has(row.id) ? { ...row, status: 'Queued', error: '' } : row))
+      )
+      await processBatch(work, health, (id, patch) => {
+        setItems((rows) => rows.map((row) => (row.id === id ? { ...row, ...patch } : row)))
+      })
     } catch (failure) {
       setError(failure.message || 'Could not process this document.')
     } finally {
@@ -127,7 +171,7 @@ function App() {
             {health?.mode === 'demo'
               ? 'API connected · Rules'
               : health?.llm_provider ?? 'Checking API…'}
-            {(health?.browser || error) && (
+            {(health?.browser || error || failed.length) && (
               <button
                 disabled={busy || !health}
                 onClick={() => {
@@ -147,17 +191,21 @@ function App() {
         <div className="title">
           <div>
             <h1>Document workspace</h1>
-            <p>Process one document, review the extracted fields and export the result.</p>
+            <p>Upload a batch, inspect each result and export structured data.</p>
           </div>
-          <button className="button" disabled={busy || (!file && !text && !error)} onClick={reset}>
+          <button
+            className="button"
+            disabled={busy || (!items.length && !text && !error)}
+            onClick={reset}
+          >
             <Icon name="new" />
-            New document
+            {items.length > 1 ? 'New batch' : 'New document'}
           </button>
         </div>
         <div className="workspace">
           <section className="panel input" aria-label="Source document">
             <div className="panel-heading">
-              <h2>Source document</h2>
+              <h2>Source documents</h2>
               <select
                 aria-label="Load sample"
                 value=""
@@ -192,7 +240,7 @@ function App() {
                   }}
                 >
                   <Icon name={key === 'upload' ? 'upload' : 'type'} />
-                  {key === 'upload' ? 'Upload file' : 'Paste text'}
+                  {key === 'upload' ? 'Upload files' : 'Paste text'}
                 </button>
               ))}
             </div>
@@ -222,7 +270,9 @@ function App() {
               </>
             ) : (
               <div
-                className={dragging ? 'drop active' : 'drop'}
+                className={['drop', dragging && 'active', items.length && 'compact']
+                  .filter(Boolean)
+                  .join(' ')}
                 onDragOver={(event) => {
                   event.preventDefault()
                   if (!busy) setDragging(true)
@@ -238,9 +288,10 @@ function App() {
               >
                 <input
                   hidden
-                  disabled={busy}
+                  disabled={busy || !health}
                   ref={picker}
                   type="file"
+                  multiple
                   aria-label="Choose document"
                   accept={formats.map((ext) => '.' + ext).join(',')}
                   onChange={(event) => {
@@ -248,58 +299,58 @@ function App() {
                     event.target.value = ''
                   }}
                 />
-                {file ? (
-                  <>
-                    <Icon name="file" size={34} />
-                    <strong>{file.name}</strong>
-                    <span>{(file.size / 1024).toFixed(1)} KB</span>
-                    <button
-                      className="button"
-                      disabled={busy}
-                      onClick={() => {
-                        clearOutput()
-                        setFile(null)
-                      }}
-                    >
-                      <Icon name="clear" />
-                      Remove file
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <span className="upload-icon">
-                      <Icon name="upload" size={24} />
-                    </span>
-                    <strong>Drop a file here</strong>
-                    <span>
-                      {formats.join(', ').toUpperCase()} · Up to {health?.max_upload_mb || 10} MB
-                    </span>
-                    <button
-                      className="button"
-                      disabled={busy}
-                      onClick={() => picker.current.click()}
-                    >
-                      Browse files
-                    </button>
-                  </>
-                )}
+                <span className="upload-icon">
+                  <Icon name="upload" size={24} />
+                </span>
+                <strong>Drop files here</strong>
+                <span>{formats.join(' · ').toUpperCase()}</span>
+                <span>
+                  Up to {MAX_FILES} files · {health?.max_upload_mb || 10} MB each
+                </span>
+                <button
+                  className="button"
+                  disabled={busy || !health || items.length >= MAX_FILES}
+                  onClick={() => picker.current.click()}
+                >
+                  {items.length ? 'Add files' : 'Browse files'}
+                </button>
               </div>
             )}
-            {(error || fileProblem) && (
+            {!editing && items.length > 0 && (
+              <Queue
+                items={items}
+                selected={current.id}
+                select={setSelected}
+                busy={busy || !health}
+                remove={remove}
+                retry={run}
+              />
+            )}
+            {error && (
               <div role="alert">
                 <Icon name="warning" />
-                {error || fileProblem}
+                {error}
               </div>
             )}
-            <button className="run" disabled={!ready || busy} onClick={run}>
-              {busy ? (
-                'Processing document…'
-              ) : (
-                <>
-                  Process document <Icon name="arrow" />
-                </>
-              )}
+            <button className="run" disabled={!ready || busy} onClick={() => run()}>
+              {busy
+                ? 'Processing…'
+                : editing
+                ? 'Process document'
+                : pending.length
+                ? pending.length === 1
+                  ? 'Process document'
+                  : `Process ${pending.length} documents`
+                : failed.length
+                ? `Retry failed (${failed.length})`
+                : items.length
+                ? 'No pending files'
+                : 'Process document'}
+              <Icon name="arrow" />
             </button>
+            {!editing && (
+              <p className="parallel">Up to {CONCURRENCY} files at a time · Independent results</p>
+            )}
             <p className="privacy">
               {health?.browser
                 ? 'API unavailable. Files stay in this browser. Results need manual verification.'
@@ -312,9 +363,26 @@ function App() {
           </section>
           <div ref={output} className="output-wrap">
             {result ? (
-              <Results result={result} />
+              <Results
+                key={result.job_id}
+                result={result}
+                filename={!editing && current?.file.name}
+              />
             ) : (
-              <Progress busy={busy} error={error || fileProblem} ready={ready} />
+              <>
+                {!editing && current && (
+                  <div className="focus-file">
+                    <Icon name="file" />
+                    {current.file.name}
+                    <span>{current.status}</span>
+                  </div>
+                )}
+                <Progress
+                  busy={editing ? busy : current?.status === 'Processing'}
+                  error={error || (!editing && current?.error)}
+                  ready={ready}
+                />
+              </>
             )}
           </div>
         </div>

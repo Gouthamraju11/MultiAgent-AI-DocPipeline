@@ -4,11 +4,20 @@ import csv
 import io
 import json
 import re
+import shutil
+import subprocess
+import sys
 import zipfile
 from collections.abc import Iterable
 from pathlib import Path
 
-SUPPORTED_EXTENSIONS = {".txt", ".md", ".json", ".csv", ".pdf", ".docx"}
+from serverless.shared.spreadsheets import WorkbookError, read_workbook
+
+SUPPORTED_EXTENSIONS = {".txt", ".md", ".json", ".csv", ".pdf", ".docx", ".xls", ".xlsx"}
+# Legacy Word is binary. Never decode arbitrary bytes as text or execute macros.
+ANTIWORD = shutil.which("antiword")
+if ANTIWORD or sys.platform == "darwin":
+    SUPPORTED_EXTENSIONS.add(".doc")
 MAX_TEXT_CHARS = 200_000
 MAX_DOCX_EXPANDED_BYTES = 40 * 1024 * 1024
 
@@ -86,6 +95,39 @@ def extract_text(content: bytes, filename: str) -> str:
         raise DocumentReadError("The uploaded file is empty.")
 
     try:
+        if extension in {".xls", ".xlsx"}:
+            try:
+                return read_workbook(content, extension)
+            except WorkbookError as exc:
+                raise DocumentReadError(str(exc)) from exc
+
+        if extension == ".doc":
+            if not content.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
+                raise DocumentReadError("Could not read .doc document. Save as DOCX and retry.")
+            command = (
+                [ANTIWORD, "-m", "UTF-8.txt", "-w", "0", "-"]
+                if ANTIWORD
+                else [
+                    "/usr/bin/textutil",
+                    "-convert",
+                    "txt",
+                    "-format",
+                    "doc",
+                    "-noload",
+                    "-stdin",
+                    "-stdout",
+                ]
+            )
+            output = subprocess.run(
+                command,
+                input=content,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                check=True,
+                timeout=15,
+            ).stdout.decode("utf-8")
+            return _bounded(output.splitlines())
+
         if extension == ".pdf":
             import pypdf
 

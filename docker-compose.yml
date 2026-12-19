@@ -1,6 +1,8 @@
 services:
   backend:
-    build: ./backend
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
     environment:
       LLM_PROVIDER: mock
       CORS_ORIGINS: http://localhost:8080

@@ -6,8 +6,9 @@ import json
 from pathlib import PurePosixPath
 
 from shared.config import MAX_DOCUMENT_BYTES
+from shared.spreadsheets import WorkbookError, read_workbook
 
-SUPPORTED_EXTENSIONS = {".txt", ".md", ".json", ".csv", ".pdf", ".docx"}
+SUPPORTED_EXTENSIONS = {".txt", ".md", ".json", ".csv", ".pdf", ".docx", ".xlsx", ".xls"}
 
 
 class DocumentError(ValueError):
@@ -31,6 +32,11 @@ def extract_text(content: bytes, filename: str) -> str:
     if extension == ".csv":
         source = io.StringIO(_decode(content))
         return "\n".join(" | ".join(row) for row in csv.reader(source))
+    if extension in {".xls", ".xlsx"}:
+        try:
+            return read_workbook(content, extension)
+        except WorkbookError as exc:
+            raise DocumentError(str(exc)) from exc
     if extension == ".pdf":
         return _extract_pdf(content)
     return _extract_docx(content)

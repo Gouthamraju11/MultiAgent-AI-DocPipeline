@@ -1,3 +1,4 @@
+from app.extractors import SUPPORTED_EXTENSIONS
 from fastapi.testclient import TestClient
 
 INVOICE = """
@@ -20,6 +21,7 @@ def test_health_reports_honest_demo_mode(client: TestClient) -> None:
         "llm_provider": "Deterministic demo mode",
         "mode": "demo",
         "max_upload_mb": 1,
+        "extensions": sorted(ext[1:] for ext in SUPPORTED_EXTENSIONS),
     }
 
 

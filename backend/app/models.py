@@ -56,3 +56,4 @@ class HealthResponse(BaseModel):
     llm_provider: str
     mode: Literal["demo", "llm"]
     max_upload_mb: int
+    extensions: list[str]
