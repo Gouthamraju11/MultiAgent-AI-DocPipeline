@@ -4,16 +4,20 @@ import json
 import os
 import random
 import time
+from contextlib import closing
 from decimal import Decimal
 from functools import lru_cache
 from typing import Any
+from urllib.parse import unquote_plus
 
 import boto3
 from botocore.exceptions import ClientError
-from shared.config import document_bucket, table_name
+from shared.config import MAX_DOCUMENT_BYTES, document_bucket, table_name
 from shared.logging import log
 
 
+# AWS handoff: these existing lazy clients belong to the queued deployment
+# only. Configure the function role, job table, document bucket and queues there.
 @lru_cache(maxsize=1)
 def table():
     return boto3.resource("dynamodb").Table(table_name())
@@ -54,7 +58,7 @@ def mark_stage_running(job_id: str, stage: str, output_field: str) -> bool:
         table().update_item(
             Key={"job_id": job_id},
             UpdateExpression="SET #status=:status, updated_at=:now ADD #attempts :one",
-            ConditionExpression="attribute_not_exists(#output)",
+            ConditionExpression="attribute_exists(job_id) AND attribute_not_exists(#output) AND expires_at > :now",
             ExpressionAttributeNames={
                 "#status": "status",
                 "#attempts": f"{stage}_attempts",
@@ -74,11 +78,15 @@ def mark_stage_running(job_id: str, stage: str, output_field: str) -> bool:
         raise
 
 
-def complete_stage(job_id: str, stage: str, output_field: str, output: object, next_status: str) -> None:
+def complete_stage(
+    job_id: str, stage: str, output_field: str, output: object, next_status: str
+) -> None:
     event = {"stage": stage, "status": "complete", "at": int(time.time())}
     table().update_item(
         Key={"job_id": job_id},
-        UpdateExpression="SET #output=:output, #status=:status, updated_at=:now, audit_trail=list_append(if_not_exists(audit_trail,:empty),:event)",
+        # A worker may finish after another delivery has committed the stage.
+        ConditionExpression="attribute_exists(job_id) AND attribute_not_exists(#output) AND expires_at > :now",
+        UpdateExpression="SET #output=:output, #status=:status, updated_at=:now, audit_trail=list_append(if_not_exists(audit_trail,:empty),:event) REMOVE last_error, failed_stage",
         ExpressionAttributeNames={"#output": output_field, "#status": "status"},
         ExpressionAttributeValues={
             ":output": to_dynamo(output),
@@ -90,14 +98,23 @@ def complete_stage(job_id: str, stage: str, output_field: str, output: object, n
     )
 
 
-def fail_job(job_id: str, stage: str, error: Exception) -> None:
-    safe_message = f"{type(error).__name__}: {str(error)[:300]}"
+def fail_job(job_id: str, stage: str, error: Exception, final: bool = False) -> None:
+    safe_message = type(error).__name__
     table().update_item(
         Key={"job_id": job_id},
+        # Stale retries must never move an already completed job backwards.
+        ConditionExpression="attribute_exists(job_id) AND expires_at > :now AND #status IN (:running, :retrying, :queued)",
         UpdateExpression="SET #status=:status, last_error=:error, failed_stage=:stage, updated_at=:now",
         ExpressionAttributeNames={"#status": "status"},
         ExpressionAttributeValues={
-            ":status": f"{stage.upper()}_RETRYING",
+            ":status": "FAILED" if final else f"{stage.upper()}_RETRYING",
+            ":running": f"{stage.upper()}_RUNNING",
+            ":retrying": f"{stage.upper()}_RETRYING",
+            ":queued": {
+                "classify": "EXTRACTION_QUEUED",
+                "extract": "VALIDATION_QUEUED",
+                "validate": "VALIDATION_QUEUED",
+            }[stage],
             ":error": safe_message,
             ":stage": stage,
             ":now": int(time.time()),
@@ -111,7 +128,10 @@ def send(queue_url: str, payload: dict[str, Any]) -> None:
         MessageBody=json.dumps(payload, separators=(",", ":")),
         MessageAttributes={
             "job_id": {"DataType": "String", "StringValue": str(payload["job_id"])},
-            "correlation_id": {"DataType": "String", "StringValue": str(payload.get("correlation_id", payload["job_id"]))},
+            "correlation_id": {
+                "DataType": "String",
+                "StringValue": str(payload.get("correlation_id", payload["job_id"])),
+            },
         },
     )
 
@@ -129,7 +149,11 @@ def put_text(job_id: str, text: str) -> str:
 
 
 def get_bytes(key: str) -> bytes:
-    return s3_client().get_object(Bucket=document_bucket(), Key=key)["Body"].read()
+    with closing(s3_client().get_object(Bucket=document_bucket(), Key=key)["Body"]) as body:
+        data = body.read(MAX_DOCUMENT_BYTES + 1)
+        if len(data) > MAX_DOCUMENT_BYTES:
+            raise ValueError("Document exceeds the processing limit")
+        return data
 
 
 def get_text(key: str) -> str:
@@ -143,29 +167,71 @@ def extend_visibility(record: dict[str, Any]) -> None:
         return
     receive_count = int(record.get("attributes", {}).get("ApproximateReceiveCount", "1"))
     delay = min(900, (2 ** min(receive_count, 7)) * 5 + random.randint(0, 5))
-    sqs_client().change_message_visibility(QueueUrl=queue_url, ReceiptHandle=receipt, VisibilityTimeout=delay)
+    sqs_client().change_message_visibility(
+        QueueUrl=queue_url, ReceiptHandle=receipt, VisibilityTimeout=delay
+    )
+
+
+def _payloads(record, stage):
+    payload = json.loads(record["body"])
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid queue message")
+    if stage != "classify":
+        return [payload]
+    if payload.get("Event") == "s3:TestEvent":
+        return []
+    records = payload.get("Records")
+    if not isinstance(records, list) or not records:
+        raise ValueError("Missing upload notifications")
+    return [{"Records": [item]} for item in records]
 
 
 def batch_handler(event: dict[str, Any], stage: str, processor) -> dict[str, list[dict[str, str]]]:
-    failures: list[dict[str, str]] = []
+    failures = []
     for record in event.get("Records", []):
         message_id = record.get("messageId", "unknown")
-        job_id = "unknown"
+        failed = False
         try:
-            payload = json.loads(record["body"])
-            job_id = str(payload.get("job_id") or _s3_job_id(payload) or job_id)
-            processor(payload)
-        except Exception as exc:
-            log("stage_failed", stage=stage, job_id=job_id, message_id=message_id, error=repr(exc))
-            if job_id != "unknown":
-                try:
-                    fail_job(job_id, stage, exc)
-                except Exception as state_error:
-                    log("failure_state_write_failed", job_id=job_id, error=repr(state_error))
+            payloads = _payloads(record, stage)
+        except (ValueError, TypeError, KeyError):
+            failed = True
+            payloads = []
+            log("invalid_message", stage=stage, message_id=message_id)
+        # Handle every object even if one fails on the last delivery.
+        for payload in payloads:
+            job_id = str(payload.get("job_id") or _s3_job_id(payload) or "unknown")
+            try:
+                processor(payload)
+            except Exception as exc:
+                failed = True
+                log(
+                    "stage_failed",
+                    stage=stage,
+                    job_id=job_id,
+                    message_id=message_id,
+                    error=type(exc).__name__,
+                )
+                if job_id != "unknown":
+                    try:
+                        count = int(
+                            record.get("attributes", {}).get("ApproximateReceiveCount", "1")
+                        )
+                        fail_job(job_id, stage, exc, count >= 4)  # template.yaml maxReceiveCount
+                    except Exception as state_error:
+                        log(
+                            "failure_state_write_failed",
+                            job_id=job_id,
+                            error=type(state_error).__name__,
+                        )
+        if failed:
             try:
                 extend_visibility(record)
             except Exception as visibility_error:
-                log("visibility_update_failed", message_id=message_id, error=repr(visibility_error))
+                log(
+                    "visibility_update_failed",
+                    message_id=message_id,
+                    error=type(visibility_error).__name__,
+                )
             failures.append({"itemIdentifier": message_id})
     return {"batchItemFailures": failures}
 
@@ -173,7 +239,9 @@ def batch_handler(event: dict[str, Any], stage: str, processor) -> dict[str, lis
 def _s3_job_id(payload: dict[str, Any]) -> str | None:
     try:
         key = payload["Records"][0]["s3"]["object"]["key"]
-        parts = key.split("/", 2)
+        if not isinstance(key, str):
+            return None
+        parts = unquote_plus(key).split("/", 2)
         return parts[1] if len(parts) == 3 and parts[0] == "uploads" else None
     except (KeyError, IndexError, TypeError):
         return None
