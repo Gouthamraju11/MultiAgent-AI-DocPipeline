@@ -36,3 +36,5 @@ Thumbs.db
 
 # AWS
 .aws/
+frontend/test-results/
+frontend/playwright-report/

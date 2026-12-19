@@ -1,16 +1,22 @@
-.PHONY: install test run-api run-ui docker
+.PHONY: install test e2e audit run-api run-ui docker
 
 install:
-	python3 -m pip install -r backend/requirements-dev.txt
+	python -m pip install -r backend/requirements-dev.txt
 	cd frontend && npm ci
 
 test:
-	PYTHONPATH=backend:serverless pytest
-	ruff check backend serverless tests test_pipeline.py
-	cd frontend && npm audit --audit-level=high && npm run build
+	python -m pytest
+	python -m ruff check backend serverless tests test_pipeline.py
+	cd frontend && npm test && npm run build
+
+e2e:
+	cd frontend && npm run test:e2e
+
+audit:
+	cd frontend && npm audit --audit-level=high
 
 run-api:
-	cd backend && uvicorn main:app --reload --port 8000
+	python -m uvicorn main:app --app-dir backend --reload --port 8000
 
 run-ui:
 	cd frontend && npm run dev
